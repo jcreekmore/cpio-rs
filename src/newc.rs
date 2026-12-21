@@ -1,6 +1,6 @@
 //! Read/write `newc` (SVR4) format archives.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 
 const HEADER_LEN: usize = 110; // 6 byte magic number + 104 bytes of metadata
 
@@ -328,8 +328,10 @@ impl<R: Read> Reader<R> {
         &self.entry
     }
 
-    /// Finishes reading this entry and returns the underlying reader in a
-    /// position ready to read the next entry (if any).
+    /// Finishes reading this entry, including its alignment padding, and
+    /// returns the underlying reader. After a trailer, any archive padding
+    /// remains unread. See [Reader::finish_with_archive_padding] for
+    /// reading concatenated archives with a buffered reader.
     pub fn finish(mut self) -> io::Result<R> {
         let remaining = self.entry.file_size - self.bytes_read;
         if remaining > 0 {
@@ -357,6 +359,55 @@ impl<R: Read> Reader<R> {
             self.inner.read_exact(&mut padding)?;
         }
         Ok(self.inner)
+    }
+}
+
+impl<R: BufRead> Reader<R> {
+    /// Finishes this entry and also skips NUL archive padding if it is a trailer.
+    ///
+    /// The first nonzero byte remains in the returned reader for [Reader::new]
+    /// to validate. After a trailer, use `fill_buf()?.is_empty()` on the same
+    /// buffered reader to detect EOF before attempting to read another header.
+    ///
+    /// ```
+    /// use cpio::NewcReader;
+    /// use std::io::{self, BufRead};
+    ///
+    /// fn list(mut input: impl BufRead) -> io::Result<()> {
+    ///     loop {
+    ///         let reader = NewcReader::new(input)?;
+    ///         let trailer = reader.entry().is_trailer();
+    ///         if !trailer {
+    ///             println!("{}", reader.entry().name());
+    ///         }
+    ///         input = reader.finish_with_archive_padding()?;
+    ///         if trailer && input.fill_buf()?.is_empty() {
+    ///             return Ok(());
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    pub fn finish_with_archive_padding(self) -> io::Result<R> {
+        let trailer = self.entry().is_trailer();
+        let mut inner = self.finish()?;
+        if !trailer {
+            return Ok(inner);
+        }
+
+        loop {
+            let buf = match inner.fill_buf() {
+                Ok([]) => return Ok(inner),
+                Ok(buf) => buf,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if let Some(index) = buf.iter().position(|&byte| byte != 0) {
+                inner.consume(index);
+                return Ok(inner);
+            }
+            let len = buf.len();
+            inner.consume(len);
+        }
     }
 }
 
